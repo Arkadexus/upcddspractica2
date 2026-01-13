@@ -1,0 +1,410 @@
+---
+title: "Actividad Evaluable 2 Data Driven Security"
+author: "Eduard Serra Tejedor"
+date: "2025-12-16"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### Librerias utilizadas:
+
+```{r libraries}
+library(httr)
+library(XML)
+library(ggplot2)
+library(gridExtra)
+library(dplyr) 
+```
+
+# Practica 2 — Web Scraping con R
+
+---
+
+## Pregunta 1 — Web Scraping
+
+Queremos programar un programa de tipo web scrapping con el que podamos obtener 
+una página web, mediante su URL, y poder analizar su contenido HTML con tal de extraer
+datos e información específica.
+
+Nuestro programa ha de ser capaz de cumplir con los siguientes pasos:
+
+---
+
+### Paso 1
+
+Descargar la página web de la URL indicada, y almacenarlo en un formato de R 
+apto para ser tratado.
+
+El primer paso para realizar tareas de crawling y scraping es poder descargar los 
+datos de la web. Para esto usaremos la capacidad de R y de sus librerías (httr y 
+XML) para descargar webs y almacenarlas en variables que podamos convertir 
+en un formato fácil de analizar (p.e. de HTML a XML).
+
+---
+
+
+### Ejecución:
+
+```{r download-and-parse}
+url <- "https://www.mediawiki.org/wiki/MediaWiki"
+resp <- httr::GET(url)
+html_text <- httr::content(resp, as = "text", encoding = "UTF-8")
+parsed_html <- XML::htmlParse(html_text, asText = TRUE)
+```
+
+---
+
+### Paso 2
+
+Analizar el contenido de la web, buscando el título de la página (que en HTML 
+se etiqueta como “title”).
+
+En las cabeceras web encontramos información como el título, los ficheros de 
+estilo visual, y meta-información como el nombre del autor de la página, una 
+descripción de esta, el tipo de codificación de esta, o palabras clave que indican 
+qué tipo de información contiene la página. Una vez descargada la página, y 
+convertida a un formato analizable (como XML), buscaremos los elementos de 
+tipo “title”. P.e. `<title>Titulo de Página</title>`.
+
+---
+
+### Ejecución:
+
+```{r extract-title}
+# Extraemos el título usando XPath sobre el DOM ya parseado
+page_title <- xpathSApply(parsed_html, "//title", xmlValue)
+
+# Guardamos el resultado (y lo mostramos para verificar)
+page_title
+```
+
+---
+
+### Paso 3
+
+Analizar el contenido de la web, buscando todos los enlaces (que en HTML se 
+etiquetan como “a”), buscando el texto del enlace, así como la URL.
+
+Vamos a extraer, usando las funciones de búsqueda XML, todos los enlaces que 
+salen de esta página con tal de listarlos y poder descargarlas más tarde. Sabemos 
+que estos son elementos de tipo `<a>`, que tienen el atributo `href` para indicar 
+la URL del enlace. P.e. `<a href='enlace'>Texto del Enlace</a>`. Del enlace 
+nos quedaremos con la URL de destino y con el valor del enlace (texto del 
+enlace).
+
+---
+
+### Ejecución:
+
+```{r extract-links}
+links_text <- xpathSApply(parsed_html, "//a", xmlValue)
+links_href <- xpathSApply(parsed_html, "//a", xmlGetAttr, "href")
+
+# Los NULL los normalizamos a vectores con NA
+if (is.list(links_text)) {
+  nulls_text <- sapply(links_text, is.null)
+  links_text[nulls_text] <- NA
+  links_text <- unlist(links_text)
+}
+
+if (is.list(links_href)) {
+  nulls_href <- sapply(links_href, is.null)
+  links_href[nulls_href] <- NA
+  links_href <- unlist(links_href)
+}
+
+links_df <- data.frame(
+  text = links_text,
+  url  = links_href,
+  stringsAsFactors = FALSE
+)
+
+# Comprobación
+head(links_df, 10)
+```
+
+---
+
+### Paso 4
+
+Generar una tabla con cada enlace encontrado, indicando el texto que acompaña el 
+enlace, y el número de veces que aparece un enlace con ese mismo objetivo.
+
+En este paso nos interesa reunir los datos obtenidos en el paso anterior y 
+comprobar cuántas veces aparece cada URL.
+
+---
+
+### Ejecución:
+
+```{r count-links}
+url_counts <- table(links_df$url)
+
+url_counts_df <- data.frame(
+  url   = names(url_counts),
+  times = as.numeric(url_counts),
+  stringsAsFactors = FALSE
+)
+
+links_df <- merge(
+  links_df,
+  url_counts_df,
+  by = "url",
+  all.x = TRUE
+)
+
+# Comprobación
+knitr::kable(
+  links_df[, c("text", "times", "url")],
+  caption = "Tabla de enlaces y número de apariciones"
+)
+```
+---
+
+### Paso 5
+
+Para cada enlace, seguirlo e indicar si está activo (podemos usar el código de 
+status HTTP al hacer una petición a esa URL).
+
+Usaremos la función `HEAD()` de la librería `httr`. Si la URL es relativa, la 
+convertiremos a absoluta usando el dominio base. Si la URL empieza por `//`, le 
+añadiremos `https:`. Si es un ancla `#...`, apunta a la misma página.
+
+Se recomienda poner un tiempo de espera entre peticiones con `Sys.sleep()`.
+
+---
+
+### Ejecución:
+
+```{r check-links-status}
+base_domain <- "https://www.mediawiki.org"
+page_url <- url
+
+unique_urls <- unique(links_df$url)
+
+status_codes <- rep(NA_integer_, length(unique_urls))
+
+for (i in seq_along(unique_urls)) {
+  u <- unique_urls[i]
+
+  if (is.na(u) || nchar(u) == 0) {
+    next
+  }
+
+  if (grepl("^https?://", u)) {
+    u_abs <- u                      
+  } else if (grepl("^//", u)) {
+    u_abs <- paste0("https:", u)    
+  } else if (grepl("^#", u)) {
+    u_abs <- page_url               
+  } else if (grepl("^/", u)) {
+    u_abs <- paste0(base_domain, u) 
+  } else {
+    u_abs <- paste0(base_domain, "/", u)  
+  }
+
+  res <- tryCatch(httr::HEAD(u_abs), error = function(e) NULL)
+
+  if (!is.null(res)) {
+    status_codes[i] <- httr::status_code(res)
+  }
+
+  Sys.sleep(0.25)
+}
+
+status_df <- data.frame(
+  url = unique_urls,
+  status_code = status_codes,
+  stringsAsFactors = FALSE
+)
+
+links_df <- merge(links_df, status_df, by = "url", all.x = TRUE)
+
+knitr::kable(
+  links_df[, c("text", "times", "status_code", "url")],
+  caption = "Tabla de enlaces con estado HTTP"
+)
+```
+
+---
+
+## Pregunta 2 — Infografía con gráficos (base + qplot)
+
+Elaborad, usando las librerías de gráficos base y qplot (ggplot2), una infografía sobre los datos obtenidos.
+
+### Preparación de datos
+
+```{r prep-plot-data}
+links_unique <- unique(links_df[, c("url", "times", "status_code")])
+
+links_unique$url_type <- ifelse(
+  is.na(links_unique$url),
+  NA,
+  ifelse(grepl("^https?://", links_unique$url), "Absoluta", "Relativa")
+)
+
+is_protocol_less <- !is.na(links_unique$url) & grepl("^//", links_unique$url)
+url_abs_like <- ifelse(is_protocol_less, paste0("https:", links_unique$url), links_unique$url)
+
+links_unique$link_scope <- ifelse(
+  is.na(links_unique$url),
+  NA,
+  ifelse(
+    links_unique$url_type == "Relativa",
+    "Interno (mediawiki)",
+    ifelse(grepl("^https?://www\\.mediawiki\\.org", url_abs_like), "Interno", "Externo")
+  )
+)
+```
+
+---
+
+### 1. Histograma - Frecuencia de aparición (times), separado por URL absoluta vs relativa
+```{r prep-histogram}
+p_hist <- links_unique %>%
+  mutate(
+    type = ifelse(
+      grepl("^https?://", url),
+      "URL absoluta",
+      "URL relativa"
+    )
+  ) %>%
+  ggplot(aes(x = times, fill = type)) +
+    geom_histogram(
+      color = "#e9ecef",
+      alpha = 0.6,
+      position = "identity",
+      bins = 15
+    ) +
+    scale_fill_manual(
+      values = c(
+        "URL relativa" = "#69b3a2",
+        "URL absoluta" = "#404080"
+      )
+    ) +
+    theme_minimal() +
+    labs(
+      title = "Frecuencia de aparición de enlaces",
+      subtitle = "Comparación entre URLs relativas y absolutas",
+      x = "Número de veces que aparece la URL",
+      y = "Número de URLs",
+      fill = ""
+    )
+
+p_hist
+
+```
+
+---
+
+### 2 Barras - Suma de enlaces internos vs externos (usando times)
+
+```{r plot-bars}
+scope_sum <- aggregate(
+  times ~ link_scope,
+  data = links_unique,
+  FUN = sum,
+  na.rm = TRUE
+)
+
+p_bar <- qplot(
+  x = link_scope,
+  y = times,
+  data = scope_sum,
+  geom = "col",
+  main = "Suma de apariciones: internos vs externos",
+  xlab = "",
+  ylab = "Suma de times",
+  fill = link_scope
+) +
+  scale_fill_manual(
+    values = c(
+      "Interno (mediawiki)" = "#69b3a2",
+      "Interno"             = "#69b3a2",
+      "Externo"             = "#404080"
+    )
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+p_bar
+```
+
+---
+
+### 3. Pie chart - Suma de enlaces internos vs externos (usando times)
+
+```{r plot-pie}
+status_tab <- table(links_unique$status_code, useNA = "no")
+
+status_df <- data.frame(
+  status = names(status_tab),
+  n = as.numeric(status_tab),
+  stringsAsFactors = FALSE
+)
+
+status_df$percent <- 100 * status_df$n / sum(status_df$n)
+
+p_pie <- ggplot(status_df, aes(x = "", y = n, fill = status)) +
+  geom_col(width = 1) +
+  coord_polar(theta = "y") +
+  labs(
+    title = "Porcentaje de Status Code",
+    x = "",
+    y = ""
+  ) +
+  theme_void()
+
+p_pie
+```
+
+---
+
+### Infografía final
+
+```{r infographic, fig.width=12, fig.height=12}
+gridExtra::grid.arrange(
+  p_hist, p_bar, p_pie,
+  ncol = 2
+)
+```
+
+---
+
+# Justificación
+
+
+## Ejercicio 1:
+
+### Paso 1:
+Debemos utilizar la función `GET()` para obtener el sitio web, lo extraemos como texto y lo parseamos para su tratamiento con `htmlParse()`
+
+### Paso 2:
+Utilizamos xpath para encontrar el título dentro del documento, con `xpathSApply()` podemos acceder directamente sin tener que ir por la estructura del documento.
+
+### Paso 3:
+Extraemos todos los enlaces en la página web, que usan la etiqueta `<a>`. Obtenemos el enlace a través de href. Como no siempre habrá un enlace, normalizamos los valores para evitar inconsistencias.
+
+### Paso 4:
+A partir de los enlaces extraidos, calculamos cuantas veces aparece cada URL usando `table()`, que nos permite identificar enlaces repetidos y ver la frecuencia en que aparecen.
+
+### Paso 5:
+Analizamos si los enlaces están activos haciendo peticiones de tipo HEAD para obtener el estado sin tener que descargar todo el contenido de cada página. Para evitar sobrecargar el server usamos `Sys.sleep()`. Lo integramos todo en una tabla para su visualización.
+
+## Ejercicio 2:
+
+### Preparación de los datos:
+Para generar las infografías, se parte de una tabla de enlaces únicos para cada enlace, su frecuencia y su código HTTP. A partir de la info clasificamos según el tipo y el ambito.
+
+### Histograma:
+Representa la distribución de las frecuencia de los enlaces. Usamos la variable times para medir la frecuencia y diferenciamos entre URLs absolutas y relativas, mediante colores. Además, añadimos transparencia para que los datos no se pisen.
+
+### Gráfico de barras:
+Muestra la suma de las aparaciones de enlaces internos frente a los externos. Como las relativas apuntan al dominio, se consideran internas, las absolutas se clasifican según si son del dominio mediawiki o no.
+
+### Gráfico de tarta
+Representa el porcentaje de enlaces según su código de estado HTTP. Ignoramos los valores NA para evitar distorsionar los datos.
+
